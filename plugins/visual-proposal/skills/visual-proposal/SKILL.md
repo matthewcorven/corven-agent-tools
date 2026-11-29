@@ -58,7 +58,7 @@ Slide count follows scope, not the source case's 48 slides.
 5. **Keep the deck beside the conversation.** Give slides stable IDs. Before each high-impact question,
    rebuild and set `focus.json` to its decision slide; confirm the latest good edition is served.
    Ask one focused question with the harness's question tool, matching the options shown on the slide.
-   Record the answer and affected slides, then revise. Manual navigation must pause following.
+   Record the answer and affected slides, then revise. Manual navigation must pause **Follow latest build**, which tracks committed builds only and is never live agent thinking.
    The viewer stays live while a question is pending; do not imply background authoring continues if
    the harness blocks. Keep questions and approval in Chat, never an unauthenticated preview API.
 6. **Respect absent decisions.** If the question tool says the user is unavailable, continue with

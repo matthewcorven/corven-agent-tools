@@ -14,13 +14,20 @@ The example README contains reproducible commands and prerequisite details.
 ## Live protocol
 
 `focus.json` contains `title`, `downloadName`, `focus` (a stable `<!-- slide: id -->`) and `phase`.
-The preview serves only `/`, `/index.html`, `/__status` and a favicon, on `127.0.0.1`.
-It does not serve the source repository or accept commands/answers.
+The preview serves only `/`, `/index.html`, `/__status` (snapshot), `/__deck` (latest committed
+`{ revision, builtAt, focus, slides: [{ index, name, title, html }] }`), `/__events` (Server-Sent Events)
+and a favicon, on `127.0.0.1`. It does not serve the source repository or accept commands/answers.
 
-The browser polls for a new revision or focus. A successful build replaces the deck atomically;
-build failures preserve the previous HTML with an explicit error. Manual navigation turns follow
-off and preserves position across rebuilds. Re-enabling follow selects the most recent focus.
-Standalone `file://` HTML does not poll and needs no network. Use a separate port for each preview.
+The browser subscribes to `GET /__events` (`text/event-stream`, keepalive comments, no polling). Events
+fire only for **committed** state: `revision` after a build completes cleanly and its deck is atomically
+written, `focus` after a validated `focus.json` change, and `status` to report a completed build failure or
+recovery (it never changes the deck). Partial or in-flight edits emit nothing. The page then fetches
+`/__deck` and patches only the changed slides **in place**: no `location.replace`/reload, keyboard focus,
+zoom and the reader's slide position survive. If the viewer script itself changed, the page says so and
+waits for a manual reload. Build failures preserve the previous HTML with an explicit error. Manual
+navigation turns **Follow latest build** off; re-enabling it selects the most recent committed focus. The
+label means the latest committed build, never live agent thinking.
+Standalone `file://` HTML has no event stream and needs no network. Use a separate port for each preview.
 
 Open the preview through the harness's browser tool when available, otherwise provide its URL.
 Keep it running beyond the turn only through a supported detached-service mechanism and verify
@@ -50,7 +57,7 @@ remote includes, arbitrary source file reads or remote images.
 
 Run a build and test from the copied example directory. Playwright checks every slide and image
 at desktop, phone and narrow side-panel sizes; exact embedded Markdown; zero offline HTTP requests;
-navigation/zoom/read-all; and focus/reload/error behavior. The test also starts the real loopback server
+navigation/zoom/read-all; and focus/in-place-update/error behavior. The test also starts the real loopback server
 on an ephemeral port to check routes and watcher rebuild/failure behavior. It never uses the user's
 active preview port.
 

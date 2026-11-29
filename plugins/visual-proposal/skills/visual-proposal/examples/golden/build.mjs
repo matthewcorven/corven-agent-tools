@@ -100,26 +100,37 @@ const { html, css } = marp.render(processed);
 const titles = [...markdown.matchAll(/^#{1,2} (.+)$/gm)].map(match => match[1].replace(/<[^>]+>/g, ' '));
 const count = (html.match(/<section\b/g) || []).length;
 if (ids.length !== count || titles.length !== count || new Set(ids).size !== count) throw new Error(`Slide metadata mismatch: ids=${ids.length}, titles=${titles.length}, sections=${count}`);
-const data = JSON.stringify({ revision, ids, titles, markdown, sources, ...focus }).replaceAll('<', '\\u003c');
+const slideHtml = html.match(/<section\b[\s\S]*?<\/section>/g) || [];
+if (slideHtml.length !== count) throw new Error(`Slide extraction mismatch: ${slideHtml.length} of ${count}`);
+const builtAt = new Date().toISOString();
+const scriptSha = hash(appScript);
+const data = JSON.stringify({ revision, ids, titles, markdown, sources, scriptSha, ...focus }).replaceAll('<', '\\u003c');
 const output = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>${escape(focus.title)}</title><style>${css}\n${appStyle}</style></head>
 <body><header class="chrome"><span class="brand">${escape(focus.title)}</span>
 <button id="previous" aria-label="Previous slide">Previous</button><select id="slide-picker" aria-label="Choose slide"></select>
-<button id="next" aria-label="Next slide">Next</button><button id="follow" aria-pressed="true">Follow latest: on</button></header>
+<button id="next" aria-label="Next slide">Next</button><button id="follow" aria-pressed="true">Follow latest build</button></header>
 <main id="stage"><div id="deck">${html}</div></main>
 <nav class="chrome" aria-label="Presentation tools"><span id="counter"></span><button id="reading">Read all</button>
 <button id="zoom">Zoom diagram</button><button id="source">Download Markdown</button>
 <span class="brand"></span><span>Proposal, not implementation authorization</span></nav>
-<div class="status"><span id="live-status" role="status">Loading preview</span><span>Arrow keys navigate; manual navigation pauses following</span></div>
+<div class="status"><span id="live-status" role="status">Loading preview</span><span>Arrow keys navigate; manual navigation pauses following the latest build</span></div>
 <details><summary>About this presentation</summary><p>Diagrams are locally rendered from Mermaid and PlantUML in Marp Markdown. Everything needed to read the deck is embedded. Questions and approvals stay in Chat. Presentation evidence is not product acceptance.</p>
 <details><summary>Third-party notices</summary><pre>${escape(marpLicense + '\n\n' + mermaidLicense)}</pre></details></details>
 <script id="deck-data" type="application/json">${data}</script><script>${appScript}</script></body></html>`;
 const temporary = join(root, `index.${process.pid}.next`);
 await writeFile(temporary, output);
 await rename(temporary, join(root, 'index.html'));
+const deckTemporary = join(root, `.cache/deck.${process.pid}.next`);
+await writeFile(deckTemporary, JSON.stringify({
+  revision, builtAt, htmlSha256: hash(output), scriptSha, ids, titles, markdown, sources, ...focus,
+  style: `${css}\n${appStyle}`,
+  slides: slideHtml.map((sectionHtml, index) => ({ index: index + 1, name: ids[index], title: titles[index], html: sectionHtml }))
+}));
+await rename(deckTemporary, join(root, '.cache/deck.json'));
 const manifestTemporary = join(root, `.cache/build.${process.pid}.next`);
-await writeFile(manifestTemporary, JSON.stringify({ revision, htmlSha256: hash(output), slides: count, ids, diagrams, ...focus }, null, 2));
+await writeFile(manifestTemporary, JSON.stringify({ revision, htmlSha256: hash(output), slides: count, ids, diagrams, builtAt, ...focus }, null, 2));
 await rename(manifestTemporary, join(root, '.cache/build.json'));
 console.log(`Built ${count} slides; ${diagrams.length} diagrams; revision ${revision}; focus ${focus.focus}`);

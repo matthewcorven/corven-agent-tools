@@ -40,7 +40,9 @@ to the source, not to an unrelated checkout.
 
 Edit Markdown/CSS/viewer files to trigger a rebuild. `focus.json` changes update the live focus without
 rebuilding; rebuild for a new standalone edition or metadata changes. Restart for builder/server changes.
-Manual navigation pauses following, including across reloads. Follow latest restores the current focus.
+Manual navigation pauses following, including across reloads. **Follow latest build** restores the latest committed focus.
+The live preview streams committed builds over Server-Sent Events (`/__events`) and patches changed slides in place
+(no reload; keyboard focus, zoom and position survive). `/__deck` returns the latest committed deck; `/__status` is a snapshot.
 Read all, arrow keys, source download and diagram zoom work offline.
 
 ## Evidence

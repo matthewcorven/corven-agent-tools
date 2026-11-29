@@ -1,6 +1,9 @@
 (() => {
-  const data = JSON.parse(document.getElementById('deck-data').textContent);
-  const slides = [...document.querySelectorAll('#deck section')];
+  const dataElement = document.getElementById('deck-data');
+  const data = JSON.parse(dataElement.textContent);
+  let slides = [...document.querySelectorAll('#deck section')];
+  const html = {};
+  slides.forEach((slide, index) => { html[data.ids[index]] = slide.outerHTML; });
   const picker = document.getElementById('slide-picker');
   const status = document.getElementById('live-status');
   const follow = document.getElementById('follow');
@@ -9,14 +12,18 @@
   let following = sessionStorage.getItem(storageKey) !== 'off';
   let reading = false;
   let zoomed = false;
-  for (const [index, slide] of slides.entries()) {
-    slide.dataset.slideId = data.ids[index];
-    slide.setAttribute('aria-label', `${index + 1}. ${data.titles[index]}`);
-    const option = document.createElement('option');
-    option.value = String(index);
-    option.textContent = `${index + 1} / ${slides.length} - ${data.titles[index]}`;
-    picker.append(option);
+  function label() {
+    picker.replaceChildren();
+    for (const [index, slide] of slides.entries()) {
+      slide.dataset.slideId = data.ids[index];
+      slide.setAttribute('aria-label', `${index + 1}. ${data.titles[index]}`);
+      const option = document.createElement('option');
+      option.value = String(index);
+      option.textContent = `${index + 1} / ${slides.length} - ${data.titles[index]}`;
+      picker.append(option);
+    }
   }
+  label();
   function layout() {
     const available = document.getElementById('stage').clientWidth - (innerWidth <= 640 ? 20 : 40);
     const compact = available < 680 && !zoomed;
@@ -37,7 +44,6 @@
       following = false;
       sessionStorage.setItem(storageKey, 'off');
     }
-    follow.textContent = `Follow latest: ${following ? 'on' : 'off'}`;
     follow.setAttribute('aria-pressed', String(following));
     slides.forEach((slide, i) => { slide.hidden = !reading && i !== current; });
     picker.value = String(current);
@@ -88,26 +94,81 @@
     follow.disabled = true;
     return;
   }
-  async function poll() {
-    try {
-      const response = await fetch('/__status', { cache: 'no-store' });
-      if (!response.ok) throw new Error(`Preview status: HTTP ${response.status}`);
-      const latest = await response.json();
-      status.textContent = latest.error ? `Build failed: ${latest.error}` : `Live edition - ${latest.phase}`;
-      if (latest.error || latest.building) return;
-      if (!latest.ids.includes(latest.focus)) throw new Error(`Unknown focus: ${latest.focus}`);
-      if (latest.revision !== data.revision) {
-        const target = following ? latest.focus : data.ids[current];
-        location.replace(`${location.pathname}?revision=${encodeURIComponent(latest.revision)}#${target}`);
-        return;
-      }
-      data.focus = latest.focus;
-      if (following && current !== data.ids.indexOf(data.focus)) show(data.ids.indexOf(data.focus));
-    } catch (error) {
-      status.textContent = `Preview disconnected - retained slide remains available (${error.message})`;
-    } finally {
-      setTimeout(poll, 1200);
-    }
+  const runningScript = data.scriptSha;
+  const stylesheet = document.querySelector('head style');
+  let applying = Promise.resolve();
+  function pathOf(root, node) {
+    const path = [];
+    for (; node && node !== root; node = node.parentNode) path.unshift([...node.parentNode.childNodes].indexOf(node));
+    return path;
   }
-  poll();
+  function nodeAt(root, path) {
+    return path.reduce((node, step) => node?.childNodes[step], root);
+  }
+  // Patches only the slides whose committed HTML changed; focus, zoom, scroll and position are never reset.
+  function patch(deck) {
+    const active = document.activeElement;
+    const currentId = data.ids[current];
+    const parent = slides[0].parentNode;
+    const restore = [];
+    const next = deck.slides.map(slide => {
+      const existing = slides[data.ids.indexOf(slide.name)];
+      const template = document.createElement('template');
+      template.innerHTML = slide.html;
+      const fresh = template.content.firstElementChild;
+      if (existing && html[slide.name] === fresh.outerHTML) return existing;
+      if (existing && active && existing.contains(active)) restore.push([fresh, pathOf(existing, active)]);
+      html[slide.name] = fresh.outerHTML;
+      return fresh;
+    });
+    for (const old of slides) if (!next.includes(old)) old.remove();
+    next.forEach((slide, index) => {
+      const reference = parent.querySelectorAll(':scope > section')[index];
+      if (reference !== slide) parent.insertBefore(slide, reference || null);
+    });
+    for (const name of Object.keys(html)) if (!deck.ids.includes(name)) delete html[name];
+    slides = next;
+    Object.assign(data, { revision: deck.revision, ids: deck.ids, titles: deck.titles, markdown: deck.markdown, sources: deck.sources,
+      focus: deck.focus, phase: deck.phase, scriptSha: deck.scriptSha, downloadName: deck.downloadName, title: deck.title });
+    dataElement.textContent = JSON.stringify(data).replaceAll('<', '\\u003c');
+    if (stylesheet && stylesheet.textContent !== deck.style) stylesheet.textContent = deck.style;
+    label();
+    const kept = deck.ids.indexOf(currentId);
+    current = following ? Math.max(0, deck.ids.indexOf(deck.focus)) : kept < 0 ? Math.min(current, slides.length - 1) : kept;
+    show(current);
+    for (const [fresh, path] of restore) nodeAt(fresh, path)?.focus?.();
+  }
+  async function apply() {
+    const response = await fetch('/__deck', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Committed deck: HTTP ${response.status}`);
+    const deck = await response.json();
+    if (!deck.ids.includes(deck.focus)) throw new Error(`Unknown focus: ${deck.focus}`);
+    if (deck.revision !== data.revision) patch(deck);
+    else applyFocus(deck);
+    if (deck.scriptSha !== runningScript) say('Live edition - viewer code changed; reload this page when convenient to apply it');
+  }
+  function applyFocus(latest) {
+    data.focus = latest.focus;
+    data.phase = latest.phase;
+    if (following && data.ids.includes(data.focus)) show(data.ids.indexOf(data.focus));
+  }
+  const say = text => { status.textContent = text; };
+  const stream = new EventSource('/__events');
+  stream.addEventListener('open', () => say(`Live edition - ${data.phase}`));
+  stream.addEventListener('error', () => say('Preview disconnected - retained slide remains available (event stream closed)'));
+  stream.addEventListener('status', event => {
+    const { error } = JSON.parse(event.data);
+    say(error ? `Build failed: ${error}` : `Live edition - ${data.phase}`);
+  });
+  stream.addEventListener('revision', event => {
+    const latest = JSON.parse(event.data);
+    if (latest.revision === data.revision) { applyFocus(latest); return; }
+    applying = applying.then(apply).then(() => {
+      if (!status.textContent.includes('viewer code changed')) say(`Live edition - ${data.phase}`);
+    }).catch(failure => say(`Build failed: ${failure.message}`));
+  });
+  stream.addEventListener('focus', event => {
+    applyFocus(JSON.parse(event.data));
+    say(`Live edition - ${data.phase}`);
+  });
 })();

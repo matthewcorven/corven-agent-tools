@@ -11,8 +11,11 @@ import { plantumlPath, verifyJar } from './plantuml.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const read = name => readFile(join(root, name), 'utf8');
-const [html, markdown, manifestText, sourcesText, focusText] =
-  await Promise.all(['index.html', 'deck.md', '.cache/build.json', 'sources.json', 'focus.json'].map(read));
+const [html, markdown, manifestText, sourcesText, focusText, appScript] =
+  await Promise.all(['index.html', 'deck.md', '.cache/build.json', 'sources.json', 'focus.json', 'app.js'].map(read));
+assert.doesNotMatch(appScript, /location\.(replace|reload|assign)\(|setTimeout\(poll/, 'C11: viewer must never reload or poll');
+assert.match(appScript, /new EventSource\('\/__events'\)/, 'C11: viewer must subscribe to committed-build events');
+assert.match(html, /id="follow"[^>]*>Follow latest build</, 'C11: Follow control is labelled "Follow latest build"');
 const manifest = JSON.parse(manifestText);
 const focus = JSON.parse(focusText);
 const evidence = join(root, 'evidence');
@@ -46,6 +49,36 @@ const diagrams = async locator => locator.evaluateAll(async images => {
   }));
 });
 const observe = page => page.on('pageerror', error => pageErrors.push(error.message));
+async function openEvents(url) {
+  const controller = new AbortController();
+  const response = await fetch(`${url}/__events`, { signal: controller.signal });
+  const events = [];
+  (async () => {
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for await (const chunk of response.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let end;
+      while ((end = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const name = frame.match(/^event: (.+)$/m)?.[1];
+        const payload = frame.match(/^data: (.+)$/m)?.[1];
+        if (name) events.push({ name, data: JSON.parse(payload), at: Date.now() });
+      }
+    }
+  })().catch(() => {});
+  return { response, events, close: () => controller.abort() };
+}
+async function until(predicate, label, timeout = 45000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await predicate();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(`Timed out: ${label}\n${serverLog}`);
+}
 async function waitForStatus(url, predicate, label) {
   const deadline = Date.now() + 45000;
   while (Date.now() < deadline) {
@@ -171,6 +204,106 @@ try {
   await live.waitForFunction(() => document.getElementById('live-status').textContent.includes('Unknown focus'));
   await writeFocus(manifest.ids[0]);
   await waitForStatus(url, status => !status.error, 'focus correction');
+  // C11: committed-revision SSE and in-place DOM updates (no reload, no focus or zoom reset)
+  const sse = await openEvents(url);
+  assert.match(sse.response.headers.get('content-type'), /^text\/event-stream/);
+  assert.match(sse.response.headers.get('cache-control'), /no-cache/);
+  assert.equal((await fetch(`${url}/__events`, { method: 'POST' })).status, 405, 'Event stream is read-only');
+  const snapshot = await (await fetch(`${url}/__deck`)).json();
+  assert.deepEqual(Object.keys(snapshot.slides[0]).sort(), ['html', 'index', 'name', 'title']);
+  assert.equal(snapshot.slides.length, manifest.slides);
+  assert.ok(snapshot.revision && snapshot.builtAt && snapshot.focus, '/__deck carries { revision, builtAt, focus, slides }');
+  await until(() => sse.events.some(event => event.name === 'revision' && event.data.revision === snapshot.revision), 'initial committed snapshot event');
+  const c11 = await context.newPage();
+  observe(c11);
+  let navigations = 0;
+  await c11.goto(url);
+  c11.on('load', () => { navigations++; });
+  await c11.evaluate(() => {
+    window.__c11NoReloadSentinel = 'alive';
+    window.__c11FirstSlide = document.querySelector('#deck section');
+    window.__c11Origin = performance.timeOrigin;
+  });
+  assert.equal(await c11.locator('#follow').textContent(), 'Follow latest build');
+  await c11.click('#next');
+  assert.equal(await c11.locator('#follow').getAttribute('aria-pressed'), 'false', 'Manual navigation pauses following');
+  await c11.click('#zoom');
+  await c11.locator('#slide-picker').focus();
+  const zoomedWidth = await c11.locator('#deck').evaluate(deck => deck.getBoundingClientRect().width);
+  const position = await c11.evaluate(() => location.hash);
+  const last = manifest.ids.length - 1;
+
+  // An invalid (uncommitted) build must emit no revision event and leave the committed deck untouched.
+  const beforeInvalid = sse.events.length;
+  await writeFile(join(fixture, 'deck.md'), `${markdown}\n<!-- slide: opening -->\n`);
+  await waitForStatus(url, status => !status.building && status.error?.includes('Slide metadata mismatch'), 'C11 invalid build');
+  await until(() => sse.events.slice(beforeInvalid).some(event => event.name === 'status' && event.data.error), 'failure status event');
+  assert.deepEqual(sse.events.slice(beforeInvalid).filter(event => ['revision', 'focus'].includes(event.name)), [],
+    'No revision/focus event for an uncommitted or failed build');
+  assert.equal((await (await fetch(`${url}/__deck`)).json()).revision, snapshot.revision, 'Committed deck is unchanged by a failed build');
+
+  const beforeCommit = sse.events.length;
+  await writeFile(join(fixture, 'deck.md'), `${markdown}\nC11 in-place marker\n`);
+  const committed = await until(() => sse.events.slice(beforeCommit).find(event => event.name === 'revision'), 'committed revision event');
+  const afterStatus = await (await fetch(`${url}/__status`)).json();
+  assert.notEqual(committed.data.revision, snapshot.revision);
+  assert.equal(afterStatus.revision, committed.data.revision, 'Event names the build that was actually committed');
+  assert.equal((await (await fetch(`${url}/__deck`)).json()).revision, committed.data.revision);
+  await c11.waitForFunction(revision => JSON.parse(document.getElementById('deck-data').textContent).revision === revision, committed.data.revision);
+  await c11.waitForFunction(id => document.querySelector(`#deck section[data-slide-id="${id}"]`)?.textContent.includes('C11 in-place marker'), manifest.ids[last]);
+  const kept = await c11.evaluate(() => ({
+    sentinel: window.__c11NoReloadSentinel, firstSlideSame: window.__c11FirstSlide === document.querySelector('#deck section'),
+    firstSlideConnected: window.__c11FirstSlide.isConnected, origin: performance.timeOrigin === window.__c11Origin,
+    active: document.activeElement.id, zoomed: document.body.classList.contains('zoomed'),
+    zoomLabel: document.getElementById('zoom').textContent, hash: location.hash,
+    follow: document.getElementById('follow').getAttribute('aria-pressed'), picker: document.getElementById('slide-picker').options.length
+  }));
+  assert.equal(kept.sentinel, 'alive', 'C11: page was not reloaded');
+  assert.equal(navigations, 0, 'C11: no document load occurred after the first');
+  assert.ok(kept.origin && kept.firstSlideSame && kept.firstSlideConnected, 'Unchanged slides keep their DOM nodes');
+  assert.equal(kept.active, 'slide-picker', 'C11: keyboard focus survives the committed update');
+  assert.equal(kept.zoomed, true, 'C11: zoom survives');
+  assert.equal(kept.zoomLabel, 'Fit slide');
+  assert.equal(await c11.locator('#deck').evaluate(deck => deck.getBoundingClientRect().width), zoomedWidth, 'Zoom geometry survives');
+  assert.equal(kept.hash, position, 'Manual slide position survives while follow is off');
+  assert.equal(kept.follow, 'false');
+  assert.equal(kept.picker, manifest.slides);
+
+  // Follow ON: a committed focus change moves the slide in place, still without reload or focus loss.
+  await c11.click('#follow');
+  assert.equal(await c11.locator('#follow').getAttribute('aria-pressed'), 'true');
+  await writeFocus(manifest.ids[4]);
+  await c11.waitForFunction(id => location.hash === `#${id}`, manifest.ids[4]);
+  const beforeSecond = sse.events.length;
+  await writeFile(join(fixture, 'deck.md'), `${markdown}\nC11 in-place marker two\n`);
+  await until(() => sse.events.slice(beforeSecond).some(event => event.name === 'revision'), 'second committed revision');
+  await c11.waitForFunction(id => document.querySelector(`#deck section[data-slide-id="${id}"]`)?.textContent.includes('marker two'), manifest.ids[last]);
+  assert.equal(await c11.evaluate(() => location.hash), `#${manifest.ids[4]}`, 'Follow ON keeps the committed focus slide');
+  assert.equal(await c11.evaluate(() => document.activeElement.id), 'follow', 'Focus survives with follow ON');
+  assert.equal(await c11.evaluate(() => window.__c11NoReloadSentinel), 'alive');
+  assert.equal(await c11.evaluate(() => document.body.classList.contains('zoomed')), true);
+  assert.equal(navigations, 0);
+
+  // Keyboard navigation and the Page # + Name picker still work on the patched DOM.
+  await c11.locator('h2:visible').click();
+  await c11.keyboard.press('ArrowRight');
+  assert.equal(await c11.locator('#slide-picker').inputValue(), '5');
+  assert.equal(await c11.locator('#follow').getAttribute('aria-pressed'), 'false');
+  await c11.keyboard.press('Home');
+  assert.equal(await c11.locator('#slide-picker').inputValue(), '0');
+  await c11.keyboard.press('End');
+  assert.equal(await c11.locator('#slide-picker').inputValue(), String(last));
+  await c11.selectOption('#slide-picker', '2');
+  assert.match(await c11.locator('#slide-picker option:checked').textContent(), /^3 \/ \d+ - .+/);
+  assert.equal(await c11.evaluate(() => window.__c11NoReloadSentinel), 'alive');
+  await c11.close();
+  sse.close();
+  await writeFile(join(fixture, 'deck.md'), markdown);
+  await writeFocus(manifest.ids[0]);
+  await waitForStatus(url, status => !status.building && !status.error && status.focus === manifest.ids[0], 'C11 cleanup');
+  report.checks.push('C11: /__events delivers committed revision/focus only; failed builds emit status without a revision',
+    'C11: committed rebuild patches slides in place: sentinel, DOM identity, no navigation, focus, zoom and position survive',
+    'C11: Follow latest build moves in place; keyboard and Page # + Name picker work after patching');
   const closed = once(server, 'exit');
   server.kill('SIGTERM');
   await closed;
