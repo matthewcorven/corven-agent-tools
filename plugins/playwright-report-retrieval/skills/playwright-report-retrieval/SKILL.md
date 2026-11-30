@@ -165,6 +165,7 @@ use: {
 
 ```gitignore
 playwright-report/
+.playwright-mcp/
 blob-report/
 test-results/
 playwright-reports/
